@@ -10,13 +10,17 @@
 
 // ============================================================
 
-const char FW_VERZE[] = "AnaloGauge X27 V2.2";
+const char FW_VERZE[] = "AnaloGauge X27 V2.3";
 
 //  Speedo furt čte kolo na D2. = KM/H
 //  Tacho funkce se nepoužívá, ale lze v budoucnu zapnout
 //
 //  RYCHLOST se ukazuje analogově přes krokový motorek
 //  X27 168. Od nějaké rychlosti pouze digitálně na displej.
+//
+//  V2.3: Ručička se krokuje z Timer1 přerušení (nezávisle na loop() a
+//  displeji / I2C) a cíl se vyhlazuje dolní propustí -> plynulý pohyb.
+//  Po resetu (i watchdogem) ručička zůstane kde je a čeká na první pulz.
 //
 //  Malý OLED (128x32) ukazuje km/h, ODO (v EEPROM), MAX SPEED a TRIP (v RAM).
 //
@@ -35,7 +39,7 @@ const char FW_VERZE[] = "AnaloGauge X27 V2.2";
 // 6)  PŘERUŠENÍ - TACHO
 // 7)  FILTR SPEEDA
 // 8)  FILTR TACHA
-// 8B) X27 168 - RUČIČKA SPEEDA
+// 8B) X27 168 - RUČIČKA SPEEDA (Timer1 ISR + plynulý cíl)
 // 9A) HEARTBEAT LED (diagnostika, D13)
 // 9B) ÚVODNÍ LOGO
 // 9C) I2C FIX / BUS CLEAR (HAJZLZVON)
@@ -118,6 +122,7 @@ const long MIN_VCC_PRO_ZAPIS_MV = 3400L;
 U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE); // OLED Init: Placatej zmrd 0.91"
 const unsigned long DISPLEJ_INTERVAL_MS = 100;
 const unsigned long I2C_TIMEOUT_US = 10000UL;  // max čekání na jednu I2C operaci (10 ms)
+const unsigned long I2C_RYCHLOST_HZ = 100000UL; // 100kHz, pripadne zrychlit 
 
 // ============================================================
 // 1B) NASTAVENÍ X27 168 - RUČIČKA SPEEDA
@@ -146,13 +151,18 @@ const int X27_KROKU_CELKEM = 159*4;    // *4 bo jeden krok je sekvence 4 kliků
   #error "Vyber budík: odkomentuj STADION_BUDIK nebo FICHTL_BUDIK"
 #endif
 
-// Minimální doba mezi kroky aka rychlost pohybu
+// Minimální doba mezi kroky aka rychlost pohybu (perioda Timer1 ISR)
 const unsigned long X27_MIN_KROK_US = 2000UL;
 const unsigned long X27_HOMING_KROK_US = 1500UL;  // puvodne 1300. Pomalejsi kvuli line rucicce s feritama
 
 const bool X27_OBRACENY_SMER = 1;
 
 const bool KALIBRACE_PO_RESETU = false; // Kalibrovat ručičku jen po zapnutí nebo i po resetu za jízdy?
+
+// --- Plynulost ručičky ---
+const unsigned long X27_CIL_PERIODA_MS = 10;       // jak často se přepočítá cíl ručičky
+const float X27_VYHLAZENI = 0.10;                  // 0.05 = líná/měkká, 0.20 = svižná (setrvačnost ~100 ms při 0.10)
+const unsigned long X27_DRZET_PO_RESETU_MS = 3000UL; // po resetu za jízdy ručka stojí a čeká na první pulz
 
 // ============================================================
 // 2) STAV PROGRAMU
@@ -211,10 +221,14 @@ volatile unsigned long tachoIsrCasPoslednihoPulzuUs = 0;
 volatile unsigned long tachoIsrDelkaPoslednihoIntervaluUs = 0;
 volatile bool tachoIsrMameNovyPulz = false;
 
-// -- X27 ručička speeda --
-long x27AktualniKrok __attribute__((section(".noinit")));  // kde ručička skutečně je (v krocích od nuly); přežije reset, ať víme, kde ručka vězí
-long x27CilovyKrok = 0;     // kam se má dojet
-unsigned long x27PoslednKrokUs = 0;
+// -- X27 ručička speeda (sdílené s Timer1 ISR -> volatile) --
+volatile long x27AktualniKrok __attribute__((section(".noinit")));  // kde ručička skutečně je (v krocích od nuly); přežije reset, ať víme, kde ručka vězí
+volatile long x27CilovyKrok = 0;     // kam se má dojet
+
+// -- Plynulý cíl ručičky (dolní propust) --
+float rucickaPlynule = 0.0;               // aktuální vyhlazená hodnota km/h
+bool rucickaDrzetPoResetu = false;        // po resetu za jízdy: držet ručku na místě
+unsigned long rucickaDrzetOdMs = 0;
 
 // -- Heartbeat LED (diagnostika, D13) --
 volatile uint8_t heartbeatPocitadloPreruseni = 0;
@@ -225,6 +239,9 @@ unsigned long i2cTimeoutPocet __attribute__((section(".noinit")));    // I2C tim
 unsigned int resetPocet __attribute__((section(".noinit")));          // resety za provozu (RAM přežila)
 unsigned long eepromNapetiPocet __attribute__((section(".noinit")));  // pokusy o zápis ODO odmítnuté kvůli nízkému Vcc
 #endif
+
+// Dopředné deklarace (funkce jsou definované níž)
+void vykresliDashboard();
 
 // ============================================================
 // 3) MĚŘENÍ NAPÁJENÍ (Vcc)
@@ -405,9 +422,8 @@ bool jePulzTachaDuveryhodny(float suroveRpm)
 }
 
 // ============================================================
-// 8B) X27 168 - RUČIČKA SPEEDA
+// 8B) X27 168 - RUČIČKA SPEEDA (Timer1 ISR + plynulý cíl)
 // ============================================================
-
 
 // Postupným průchodem stavy 0->1->2->3 se motorek
 // otáčí jedním směrem, opačným průchodem druhým směrem.
@@ -419,11 +435,11 @@ const uint8_t X27_SEKVENCE[4][4] = {
 };
 
 // Pošle na cívky napětí odpovídající danému kroku. "krok" může
-// být jakékoliv celé číslo (i záporné) - vezme se jen zbytek
-// po dělení 4, aby vždy vyšel platný index do tabulky.
+// být jakékoliv celé číslo (i záporné) - bitová maska &3 dá vždy
+// platný index do tabulky (a je rychlá, hodí se do ISR).
 void provedKrokX27(long krok)
 {
-  int stav = (int)(((krok % 4) + 4) % 4);
+  int stav = (int)(krok & 3);
 
   if (X27_OBRACENY_SMER)
   {
@@ -436,14 +452,15 @@ void provedKrokX27(long krok)
   digitalWrite(X27_D, X27_SEKVENCE[stav][3]);
 }
 
-
 // Homing ručičky: zajede plný rozsah a zpátky na nulu.
+// POZOR: musí běžet PŘED spuštěním Timer1 (blokující, ISR do něj nesmí zasahovat).
 void HomingRucicky()
 {
 
   // Dojet na plný rozsah.
   for (long i = 0; i < X27_KROKU_CELKEM; i++)
   {
+    wdt_reset();
     x27AktualniKrok++;
     provedKrokX27(x27AktualniKrok);
     delayMicroseconds(X27_HOMING_KROK_US);
@@ -455,72 +472,108 @@ void HomingRucicky()
   // A zpátky na nulu.
   for (long i = 0; i < X27_KROKU_CELKEM; i++)
   {
+    wdt_reset();
     x27AktualniKrok--;
     provedKrokX27(x27AktualniKrok);
     delayMicroseconds(X27_HOMING_KROK_US);
   }
 
-  x27CilovyKrok = 0;  // ať se aktualizujRucicku() nesnaží znovu nikam jet
+  x27CilovyKrok = 0;  // ať se ISR nesnaží znovu nikam jet
 }
 
-// Veřejné API - zavolej kdykoliv s požadovanou rychlostí,
-// ručička se k ní sama, plynule a neblokujícím způsobem
-// dopočítá (viz aktualizujRucicku(), volaná z loop()).
-//
-// Použití přesně podle zadání:
-//   nastavRucickuKmH(0);
-//   nastavRucickuKmH(50);
-//   nastavRucickuKmH(100);
-void nastavRucickuKmH(float hodnotaKmh)
+// Převod km/h -> cílový krok (stejné jako dřív, jen vrací hodnotu).
+long kmhNaKrok(float hodnotaKmh)
 {
-if (hodnotaKmh < 0) hodnotaKmh = 0;
-if (hodnotaKmh > LIMIT_STUPNICE) hodnotaKmh = LIMIT_STUPNICE;  // konec stupnice na ciferníku
-if (hodnotaKmh > X27_MAX_KMH) hodnotaKmh = X27_MAX_KMH;
+  if (hodnotaKmh < 0) hodnotaKmh = 0;
+  if (hodnotaKmh > LIMIT_STUPNICE) hodnotaKmh = LIMIT_STUPNICE;  // konec stupnice na ciferníku
+  if (hodnotaKmh > X27_MAX_KMH) hodnotaKmh = X27_MAX_KMH;
 
   // Pod minimem = ručička na dorazu
-  if (hodnotaKmh <= X27_MIN_KMH)
-  {
-    x27CilovyKrok = 0;
-    return;
-  }
+  if (hodnotaKmh <= X27_MIN_KMH) return 0;
 
   float podil =
     (hodnotaKmh - X27_MIN_KMH) / (X27_MAX_KMH - X27_MIN_KMH);
 
-  x27CilovyKrok =
-    (long)(podil * X27_KROKU_CELKEM + 0.5);
+  return (long)(podil * X27_KROKU_CELKEM + 0.5);
 }
 
-// Volej z loop() při KAŽDÉM průchodu - sama si pohlídá časování
-// (X27_MIN_KROK_US) a udělá nanejvýš jeden krok za volání.
-// Díky tomu se ručička hýbe plynule na pozadí, aniž by cokoliv
-// v programu blokovala.
-void aktualizujRucicku()
+// Opačný převod: krok -> km/h (pro navázání po resetu).
+float krokNaKmh(long krok)
 {
-  if (x27AktualniKrok == x27CilovyKrok)
+  if (krok <= 0) return 0.0;
+  return X27_MIN_KMH +
+    ((float)krok / X27_KROKU_CELKEM) * (X27_MAX_KMH - X27_MIN_KMH);
+}
+
+// Veřejné API - zavolej kdykoliv s požadovanou rychlostí,
+// ručička se k ní sama a plynule dopočítá v Timer1 ISR.
+// Zápis cíle je atomický (ISR čte x27CilovyKrok).
+void nastavRucickuKmH(float hodnotaKmh)
+{
+  long novyCil = kmhNaKrok(hodnotaKmh);
+
+  uint8_t sreg = SREG;
+  cli();
+  x27CilovyKrok = novyCil;
+  SREG = sreg;
+}
+
+// Timer1: CTC, prescaler 8, přerušení každých X27_MIN_KROK_US.
+// Běží nezávisle na loop(), displeji a I2C (i když I2C visí v timeoutu).
+void nastavX27Timer()
+{
+  uint8_t sreg = SREG;
+  cli();
+  TCCR1A = 0;
+  TCCR1B = (1 << WGM12) | (1 << CS11);                                  // CTC, /8
+  OCR1A  = (uint16_t)(((F_CPU / 8UL) / 1000000UL) * X27_MIN_KROK_US - 1); // 3999 = 2 ms při 16 MHz
+  TCNT1  = 0;
+  TIFR1  = (1 << OCF1A);                                                // smazat případný starý flag
+  TIMSK1 = (1 << OCIE1A);
+  SREG = sreg;
+}
+
+// Jeden krok motorku za tik. Žádné blokování, žádná matika navíc.
+ISR(TIMER1_COMPA_vect)
+{
+  long a = x27AktualniKrok;
+  long c = x27CilovyKrok;
+  if (a == c) return;
+  if (a < c) a++; else a--;
+  x27AktualniKrok = a;
+  provedKrokX27(a);
+}
+
+// Volej z loop() při každém průchodu. Každých X27_CIL_PERIODA_MS posune
+// vyhlazený cíl ručičky o kousek k reálné (necelé) rychlosti -> analogový pohyb.
+void aktualizujCilRucicky()
+{
+  static unsigned long posledni = 0;
+  unsigned long ted = millis();
+  if (ted - posledni < X27_CIL_PERIODA_MS) return;
+  posledni = ted;
+
+  // Po resetu za jízdy ručička stojí tam, kde byla, a čeká na první pulz.
+  // Když žádný nepřijde (stojíme), po čase se uvolní a sjede na nulu.
+  if (rucickaDrzetPoResetu)
   {
-    return;
+    if (jsmeVPohybu || (ted - rucickaDrzetOdMs >= X27_DRZET_PO_RESETU_MS))
+    { rucickaDrzetPoResetu = false; }
+    else
+    { return; }
   }
 
-  unsigned long ted = micros();
+  float cil = jsmeVPohybu ? kalman_x : 0.0;   // float, ne zaokrouhlené km/h
+  cil *= TEST_MULTIPLIER;
+#ifdef TEST_RUCICKA_KMH
+  cil = TEST_RUCICKA_KMH;
+#endif
 
-  if (ted - x27PoslednKrokUs < X27_MIN_KROK_US)
-  {
-    return;
-  }
+  float rozdil = cil - rucickaPlynule;
+  if (fabs(rozdil) < 0.05) { rucickaPlynule = cil; }
+  else { rucickaPlynule += rozdil * X27_VYHLAZENI; }
 
-  x27PoslednKrokUs = ted;
-
-  if (x27AktualniKrok < x27CilovyKrok)
-  {
-    x27AktualniKrok++;
-  }
-  else
-  {
-    x27AktualniKrok--;
-  }
-
-  provedKrokX27(x27AktualniKrok);
+  nastavRucickuKmH(rucickaPlynule);
 }
 
 // ============================================================
@@ -532,8 +585,8 @@ void aktualizujRucicku()
 // viditelné, pomalé blikání (~2 Hz). Běží nezávisle na loop().
 //
 // Nekoliduje s X27 ani se speedo/tacho piny (D13 je jinak
-// volný) a nekoliduje ani s Timerem0 (millis/delay) ani
-// s hardwarovým I2C.
+// volný) a nekoliduje ani s Timerem0 (millis/delay), Timerem1
+// (krokování ručičky) ani s hardwarovým I2C.
 
 void nastavHeartbeatTimer()
 {
@@ -588,6 +641,7 @@ void zobrazUvodniLogo()
 
   for (byte i = 0; i < LOGO_POCET_BLIKNUTI; i++)
   {
+    wdt_reset();
     digitalWrite(13, HIGH);
     delay(krokMs);
     digitalWrite(13, LOW);
@@ -640,11 +694,13 @@ void i2cBusClearPokudJeZaseknuto()
 
 // Start I2C od nuly: uvolnit piny, vyklepat sběrnici, nahodit Wire s timeoutem a displej.
 // Volá se při startu i po timeoutu za běhu.
+// Ručička se přitom dál hýbe (Timer1 ISR), I2C ji nijak neblokuje.
 void i2cStart()
 {
   Wire.end();                                  // bez tohohle bit-bang na pinech nic nehne
   i2cBusClearPokudJeZaseknuto();
   Wire.setWireTimeout(I2C_TIMEOUT_US, true);   // při timeoutu resetni TWI hardware
+  u8g2.setBusClock(I2C_RYCHLOST_HZ);           // rychlejší sběrnice = kratší překreslení
   u8g2.begin();                                // Wire.begin() + init displeje
   Wire.clearWireTimeoutFlag();                 // begin() na mrtvém displeji mohl nastavit flag
 }
@@ -679,6 +735,25 @@ void setup()
   // 8 s je hardwarový strop AVR 
   wdt_enable(WDTO_8S);
 
+  // X27 - všechny 4 piny jako výstup. A0/A1 fungujou jako
+  // normální GPIO přesně stejně jako D4/D5 - nic zvláštního
+  // se s nima dělat nemusí. (Hned na začátku, ať je ručka držená co nejdřív.)
+  pinMode(X27_A, OUTPUT);
+  pinMode(X27_B, OUTPUT);
+  pinMode(X27_C, OUTPUT);
+  pinMode(X27_D, OUTPUT);
+
+  // Magic number nesedí = studený start (v RAM je bordel).
+  // Sedí = reset za jízdy, TRIP a TOP zůstávají.
+  bool studenyStart = (tripMagic != TRIP_MAGIC);
+
+  // Poloha ručky: přežila reset a dává smysl?
+  bool poziceOk = (!studenyStart &&
+                   x27AktualniKrok >= 0 && x27AktualniKrok <= X27_KROKU_CELKEM);
+
+  // Při resetu za jízdy hned pustit proud do cívek, ať ručku drží (než naběhne I2C a zbytek).
+  if (poziceOk) { provedKrokX27(x27AktualniKrok); }
+
   // I2C: bus clear + Wire s timeoutem + displej (viz sekce 9C)
   i2cStart();
 
@@ -688,17 +763,6 @@ void setup()
   // Tacho: D3 / INT1.
   pinMode(TACHO_PIN, INPUT_PULLUP);
 
-  // X27 - všechny 4 piny jako výstup. A0/A1 fungujou jako
-  // normální GPIO přesně stejně jako D4/D5 - nic zvláštního
-  // se s nima dělat nemusí.
-  pinMode(X27_A, OUTPUT);
-  pinMode(X27_B, OUTPUT);
-  pinMode(X27_C, OUTPUT);
-  pinMode(X27_D, OUTPUT);
-
-  // Magic number nesedí = studený start (v RAM je bordel).
-  // Sedí = reset za jízdy, TRIP a TOP zůstávají.
-  bool studenyStart = (tripMagic != TRIP_MAGIC);
   if (studenyStart)
   { tripMetry = 0;
     topRychlostKmh = 0;
@@ -726,15 +790,25 @@ void setup()
 
   // Restart za jízdy (RAM přežila): hned vykreslit displej
   if (!studenyStart)
-  { vykresliDashboard(); }
+  { vykresliDashboardBezpecne(); }
 
   // Kalibrace ručky: studený start vždycky, po resetu vypnutelné
-  bool poziceOk = (x27AktualniKrok >= 0 && x27AktualniKrok <= X27_KROKU_CELKEM);
   if (studenyStart || KALIBRACE_PO_RESETU || !poziceOk)
   { x27AktualniKrok = 0;
-    HomingRucicky(); }
+    HomingRucicky();                    // blokující, Timer1 ještě neběží
+    rucickaPlynule = 0.0;
+    rucickaDrzetPoResetu = false; }
   else
-  { provedKrokX27(x27AktualniKrok); }   // jen znovu pustit proud do cívek, ať ručku drží
+  { // Reset za jízdy: ručka zůstává kde je. Cíl = aktuální poloha, jinak by ISR
+    // ručku stáhla na nulu (x27CilovyKrok je po resetu 0).
+    provedKrokX27(x27AktualniKrok);
+    x27CilovyKrok = x27AktualniKrok;
+    rucickaPlynule = krokNaKmh(x27AktualniKrok);  // dolní propust naváže odtud, žádný skok
+    rucickaDrzetPoResetu = true;                  // čekat na první pulz kola
+    rucickaDrzetOdMs = millis(); }
+
+  // Teprve TEĎ (poloha i cíl jsou konzistentní) pustit krokování ručky.
+  nastavX27Timer();
 
   // Přerušení pro kolo.
   attachInterrupt(
@@ -752,7 +826,7 @@ void setup()
   );
 #endif
 
-  vykresliDashboard();
+  vykresliDashboardBezpecne();
 
   // Přezbrojení na přísný 2s watchdog PRO BĚŽNÝ PROVOZ
   wdt_enable(WDTO_2S);
@@ -921,9 +995,9 @@ void loop()
   zkontrolujJestliStojimeSpeedo();
   zkontrolujJestliStojimeTacho();
 
-  // Ručička se posouvá nezávisle na displeji, nanejvýš jeden
-  // krok za průchod smyčkou (viz X27_MIN_KROK_US uvnitř).
-  aktualizujRucicku();
+  // Plynulý cíl ručičky (samotné krokování dělá Timer1 ISR,
+  // takže ručka jede dál i když se zrovna kreslí displej nebo visí I2C).
+  aktualizujCilRucicky();
 
   unsigned long ted = millis();
   if (ted - displejNaposledyCas >
@@ -943,16 +1017,11 @@ const uint8_t IKONA_TOP[] PROGMEM = {
 
 void vykresliDashboard()
 {
-  // Aplikace TEST násobiče - škáluje OLED i ručičku
+  // Aplikace TEST násobiče - škáluje OLED (ručička má vlastní cíl v aktualizujCilRucicky)
   unsigned int testRychlost = zobrazenaRychlostKmh * TEST_MULTIPLIER;
 #ifdef TEST_RUCICKA_KMH
   testRychlost = TEST_RUCICKA_KMH;   // kalibrace stupnice: ručka i displej drží pevnou hodnotu
 #endif
-
-  // Ručička dostává cíl při každém překreslení displeje
-  // (10x za vteřinu) - samotný pohyb je pak plynulý a
-  // neblokující, řízený z loop() přes aktualizujRucicku().
-  nastavRucickuKmH((float)testRychlost);
 
   u8g2.clearBuffer();
   //u8g2.setFont(u8g2_font_9x15B_tf);
