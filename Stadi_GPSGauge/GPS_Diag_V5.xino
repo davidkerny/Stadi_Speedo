@@ -1,0 +1,724 @@
+// ============================================================
+//  GPS_Diag v5 - diagnostika GPS (NEO-M8N) na D0/D1 pro Stadi GPSGauge
+// ============================================================
+//  Historie:
+//    v1  první verze (málo RAM opraveno, sken + LIVE)
+//    v2  verze na displeji (obrazovka skenu: "DIAG v2")
+//    v3  sken ukazuje i chyby (E); když nic nenajde, ukáže RAW = surová
+//        přijatá data pro každý baud (od prvního $), nečitelné znaky = .
+//    v4  BIT obrazovka: změří délku bitu na D0 Timerem1 (0,5 us),
+//        klidovou úroveň (inverze) a z toho skutečný baud / chybu taktu MCU
+//    v5  CLK obrazovka: fuse (zdroj hodin), signatura, OSCCAL, CLKPR,
+//        Clock Failure Detection (328PB) a skutečný takt MCU změřený
+//        proti času z GPS. Po BIT měření zkusí naměřený baud (funguje
+//        i se špatným taktem). LIVE a CLK se střídají po 4 s.
+// ============================================================
+//  - LED D13 bliká ~2x/s hned od startu (= sketch běží).
+//  - Najde baud (9600, 38400, 115200, 57600, 19200, 4800):
+//    poslouchá NMEA a zároveň se modulu ptá UBX (MON-VER, CFG-PRT).
+//  - LIVE: všechny hodnoty z NMEA (RMC/GGA/GSA/GSV) + odpovědi modulu.
+//  - Nahrávat s odpojeným drátem na D0!
+// ============================================================
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <avr/wdt.h>
+#include <avr/boot.h>
+
+#define DIAG_VERZE "v5"
+
+// _1_ = 128 B buffer (málo RAM). Pro 1.3" Laskakit přepni na SH1106.
+U8G2_SSD1306_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+//U8G2_SH1106_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+
+const uint32_t BAUDY[] PROGMEM = { 9600UL, 38400UL, 115200UL, 57600UL, 19200UL, 4800UL };
+const byte POCET_BAUDU = 6;
+const unsigned long SKEN_MS = 1500UL;
+const unsigned long LIVE_TIMEOUT_MS = 5000UL;
+const unsigned long DOTAZ_MS = 5000UL;
+
+uint32_t baud(byte i) { return pgm_read_dword(&BAUDY[i]); }
+
+// ---------------- stav ----------------
+byte baudIdx = 255;                 // 255 = baud nenalezen, 254 = naměřený baud
+uint32_t aktBaud = 0;              // baud, na kterém běží LIVE
+byte d0Uroven = 0;
+uint16_t d0Hrany = 0;
+struct Sken { uint16_t bajty; byte nmea; byte ubx; byte chyby; };
+const byte VZOREK_DELKA = 19;
+char vzorek[6][VZOREK_DELKA + 1];   // surová data pro každý baud
+byte vzorekPoz = 0;
+bool vzorekDolar = false;
+char *vzorekCil = NULL;            // NULL = nezaznamenávat
+Sken sken[POCET_BAUDU];
+byte testovano = 0;                 // bitmaska otestovaných baudů
+
+// počítadla: c* = běžící sekunda, z* = minulá (zobrazená)
+uint16_t cBajty = 0, zBajty = 0;
+byte cNmea = 0, cUbx = 0, cChyby = 0, zNmea = 0, zUbx = 0, zChyby = 0;
+unsigned long casPlatne = 0, casRmc = 0;
+
+// NMEA parser
+char radek[84];
+byte delka = 0;
+bool vRadku = false;
+
+// NMEA hodnoty
+char rmcStatus = '-';
+char utc[7] = "";
+char datum[7] = "";
+float kmh = -1.0;
+char kvalita = '-';
+byte satPouz = 255;
+char hdop[6] = "";
+char fixTyp = '-';
+byte vidim[4] = { 255, 255, 255, 255 };   // GP GL GA GB
+uint16_t typyMaska = 0;
+
+// UBX parser
+byte ubxStav = 0, ubxTrida = 0, ubxId = 0, ubxCkA = 0, ubxCkB = 0;
+uint16_t ubxDelka = 0, ubxIdx = 0;
+byte ubxBuf[20];
+
+// UBX hodnoty
+char sw[22] = "";
+char modul[12] = "";
+bool verOk = false;
+bool prtOk = false;
+uint32_t prtBaud = 0;
+uint16_t prtIn = 0, prtOut = 0;
+byte acks = 0, naks = 0;
+bool stridani = false;
+
+// ---------------- takt / fuse ----------------
+byte fuseL = 0, fuseH = 0, fuseE = 0, sig2 = 0, sig0 = 0, sig1 = 0;
+byte osccal0 = 0, clkpr0 = 0, xfdcsr0 = 0;
+long gpsCs0 = -1;                   // čas GPS (setiny s od půlnoci) na začátku měření, -1 = nezačalo
+unsigned long ms0 = 0;              // millis() na začátku měření
+long dGpsCs = 0;                    // uplynulo podle GPS (setiny s)
+unsigned long dMs = 0;              // uplynulo podle millis()
+
+void nactiTakt()
+{ osccal0 = OSCCAL;
+  clkpr0 = CLKPR;
+  uint8_t sreg = SREG;
+  cli();
+  fuseL = boot_lock_fuse_bits_get(GET_LOW_FUSE_BITS);
+  fuseH = boot_lock_fuse_bits_get(GET_HIGH_FUSE_BITS);
+  fuseE = boot_lock_fuse_bits_get(GET_EXTENDED_FUSE_BITS);
+  sig0 = boot_signature_byte_get(0x0000);
+  sig1 = boot_signature_byte_get(0x0002);
+  sig2 = boot_signature_byte_get(0x0004);
+  SREG = sreg;
+  if (sig2 == 0x16) { xfdcsr0 = _SFR_MEM8(0x62); }   // XFDCSR jen na 328PB
+}
+
+// Volá se pro každý RMC s časem. Měří millis() proti času z GPS.
+void merTakt(const char *t)
+{ if (strlen(t) < 6) return;
+  for (byte i = 0; i < 6; i++) if (t[i] < '0' || t[i] > '9') return;
+  long cs = (((long)((t[0] - '0') * 10 + (t[1] - '0')) * 3600L) +
+             ((t[2] - '0') * 10 + (t[3] - '0')) * 60L +
+             ((t[4] - '0') * 10 + (t[5] - '0'))) * 100L;
+  if (t[6] == '.' && t[7] >= '0' && t[7] <= '9' && t[8] >= '0' && t[8] <= '9')
+  { cs += (t[7] - '0') * 10 + (t[8] - '0'); }
+  unsigned long ted = millis();
+
+  if (gpsCs0 < 0) { gpsCs0 = cs; ms0 = ted; dGpsCs = 0; dMs = 0; return; }
+  long d = cs - gpsCs0;
+  if (d < 0) d += 8640000L;                 // přes půlnoc
+  unsigned long m = ted - ms0;
+  // nesmysl (skok času v modulu) nebo moc dlouho -> měřit znova
+  if (m > 2000000UL || (d > 500 && (m < (unsigned long)d * 5UL || m > (unsigned long)d * 20UL)))
+  { gpsCs0 = cs; ms0 = ted; dGpsCs = 0; dMs = 0; return; }
+  dGpsCs = d; dMs = m; }
+
+// ---------------- heartbeat D13 (Timer2) ----------------
+volatile byte hbPocitadlo = 0;
+
+void nastavHeartbeat()
+{ pinMode(13, OUTPUT);
+  TCCR2A = (1 << WGM21);
+  TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20);
+  OCR2A = 249;
+  TIMSK2 = (1 << OCIE2A); }
+
+ISR(TIMER2_COMPA_vect)
+{ if (++hbPocitadlo >= 16) { hbPocitadlo = 0; PINB = _BV(5); } }   // toggle D13
+
+// ---------------- I2C bus clear (jako GPSGauge) ----------------
+void i2cBusClear()
+{ pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
+  if (digitalRead(SDA) == LOW)
+  { for (byte i = 0; i < 9; i++)
+    { if (digitalRead(SDA) == HIGH) break;
+      pinMode(SCL, OUTPUT); digitalWrite(SCL, LOW); delayMicroseconds(5);
+      pinMode(SCL, INPUT_PULLUP); delayMicroseconds(5); }
+    pinMode(SCL, OUTPUT); digitalWrite(SCL, LOW); delayMicroseconds(5);
+    pinMode(SDA, OUTPUT); digitalWrite(SDA, LOW); delayMicroseconds(5);
+    pinMode(SCL, INPUT_PULLUP); delayMicroseconds(5);
+    pinMode(SDA, INPUT_PULLUP); delayMicroseconds(5); }
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP); }
+
+// ---------------- pomocné ----------------
+byte hexCislo(char c)
+{ if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return 0; }
+
+void kopiruj(char *cil, const char *zdroj, byte max)
+{ byte i = 0;
+  while (i < max && zdroj[i]) { cil[i] = zdroj[i]; i++; }
+  cil[i] = '\0'; }
+
+const char TYPY[] PROGMEM = "RMCGGAGSAGSVVTGGLLTXTZDA";
+const byte POCET_TYPU = 8;
+
+// ---------------- NMEA ----------------
+byte pozice[22];
+byte pocetPoli = 0;
+
+const char *pole(byte n) { return n < pocetPoli ? radek + pozice[n] : ""; }
+
+void zpracujNmea()
+{ char *hv = strchr(radek, '*');
+  if (hv == NULL || strlen(hv) < 3) { cChyby++; return; }
+  byte s = 0;
+  for (char *p = radek; p < hv; p++) s ^= (byte)*p;
+  if (s != (byte)((hexCislo(hv[1]) << 4) | hexCislo(hv[2]))) { cChyby++; return; }
+  *hv = '\0';
+  if (cNmea < 255) cNmea++;
+  casPlatne = millis();
+  if (strlen(radek) < 5) return;
+
+  // typ věty
+  byte typ = POCET_TYPU;
+  for (byte i = 0; i < POCET_TYPU; i++)
+  { if (radek[2] == (char)pgm_read_byte(&TYPY[i * 3]) &&
+        radek[3] == (char)pgm_read_byte(&TYPY[i * 3 + 1]) &&
+        radek[4] == (char)pgm_read_byte(&TYPY[i * 3 + 2])) { typ = i; break; } }
+  typyMaska |= (1 << typ);
+
+  // rozsekat na pole
+  pocetPoli = 0;
+  pozice[pocetPoli++] = 0;
+  for (byte i = 0; radek[i] && pocetPoli < sizeof(pozice); i++)
+  { if (radek[i] == ',') { radek[i] = '\0'; pozice[pocetPoli++] = i + 1; } }
+
+  if (typ == 0)        // RMC
+  { merTakt(pole(1));
+    kopiruj(utc, pole(1), 6);
+    rmcStatus = pole(2)[0] ? pole(2)[0] : '?';
+    kmh = pole(7)[0] ? atof(pole(7)) * 1.852 : -1.0;
+    kopiruj(datum, pole(9), 6);
+    casRmc = millis(); }
+  else if (typ == 1)   // GGA
+  { kvalita = pole(6)[0] ? pole(6)[0] : '?';
+    satPouz = pole(7)[0] ? (byte)atoi(pole(7)) : 255;
+    kopiruj(hdop, pole(8), 5); }
+  else if (typ == 2)   // GSA
+  { fixTyp = pole(2)[0] ? pole(2)[0] : '?'; }
+  else if (typ == 3)   // GSV - satelity v dohledu, bereme ze zprávy č. 1
+  { if (strcmp(pole(2), "1") == 0)
+    { byte k = 255;
+      if (radek[0] == 'G' && radek[1] == 'P') k = 0;
+      else if (radek[0] == 'G' && radek[1] == 'L') k = 1;
+      else if (radek[0] == 'G' && radek[1] == 'A') k = 2;
+      else if ((radek[0] == 'G' && radek[1] == 'B') || (radek[0] == 'B' && radek[1] == 'D')) k = 3;
+      if (k != 255) vidim[k] = (byte)atoi(pole(3)); } }
+}
+
+void nmeaBajt(char c)
+{ if (c == '$') { delka = 0; vRadku = true; return; }
+  if (!vRadku) return;
+  if (c == '\r' || c == '\n') { vRadku = false; radek[delka] = '\0'; zpracujNmea(); return; }
+  if (delka < sizeof(radek) - 1) radek[delka++] = c;
+  else { vRadku = false; cChyby++; } }
+
+// ---------------- UBX ----------------
+void ubxCk(byte c) { ubxCkA += c; ubxCkB += ubxCkA; }
+
+void ubxPayload(byte c)
+{ if (ubxTrida == 0x0A && ubxId == 0x04)        // MON-VER
+  { if (ubxIdx < 21) { sw[ubxIdx] = c; sw[21] = '\0'; }
+    else if (ubxIdx >= 40)
+    { byte p = (ubxIdx - 40) % 30;
+      if (p < 20) ubxBuf[p] = c;
+      if (p == 19 && ubxBuf[0] == 'M' && ubxBuf[1] == 'O' && ubxBuf[2] == 'D' && ubxBuf[3] == '=')
+      { kopiruj(modul, (const char *)ubxBuf + 4, 11); } } }
+  else if (ubxTrida == 0x06 && ubxId == 0x00)   // CFG-PRT
+  { if (ubxIdx < 20) ubxBuf[ubxIdx] = c; } }
+
+void ubxHotovo()
+{ if (cUbx < 255) cUbx++;
+  casPlatne = millis();
+  if (ubxTrida == 0x0A && ubxId == 0x04) verOk = true;
+  else if (ubxTrida == 0x06 && ubxId == 0x00 && ubxDelka >= 20)
+  { prtBaud = (uint32_t)ubxBuf[8] | ((uint32_t)ubxBuf[9] << 8) |
+              ((uint32_t)ubxBuf[10] << 16) | ((uint32_t)ubxBuf[11] << 24);
+    prtIn = ubxBuf[12] | (ubxBuf[13] << 8);
+    prtOut = ubxBuf[14] | (ubxBuf[15] << 8);
+    prtOk = true; }
+  else if (ubxTrida == 0x05 && ubxId == 0x01) { if (acks < 255) acks++; }
+  else if (ubxTrida == 0x05 && ubxId == 0x00) { if (naks < 255) naks++; } }
+
+void ubxBajt(byte c)
+{ switch (ubxStav)
+  { case 0: if (c == 0xB5) ubxStav = 1; break;
+    case 1: ubxStav = (c == 0x62) ? 2 : 0; break;
+    case 2: ubxTrida = c; ubxCkA = 0; ubxCkB = 0; ubxCk(c); ubxStav = 3; break;
+    case 3: ubxId = c; ubxCk(c); ubxStav = 4; break;
+    case 4: ubxDelka = c; ubxCk(c); ubxStav = 5; break;
+    case 5: ubxDelka |= (uint16_t)c << 8; ubxCk(c); ubxIdx = 0;
+            ubxStav = (ubxDelka > 600) ? 0 : (ubxDelka ? 6 : 7); break;
+    case 6: ubxCk(c); ubxPayload(c); if (++ubxIdx >= ubxDelka) ubxStav = 7; break;
+    case 7: if (c == ubxCkA) ubxStav = 8; else { ubxStav = 0; cChyby++; } break;
+    case 8: if (c == ubxCkB) ubxHotovo(); else cChyby++; ubxStav = 0; break; } }
+
+void posliUbx(byte trida, byte id, byte data, byte delkaDat)
+{ byte hlav[4] = { trida, id, delkaDat, 0 };
+  byte a = 0, b = 0;
+  Serial.write(0xB5); Serial.write(0x62);
+  for (byte i = 0; i < 4; i++) { Serial.write(hlav[i]); a += hlav[i]; b += a; }
+  if (delkaDat) { Serial.write(data); a += data; b += a; }
+  Serial.write(a); Serial.write(b); }
+
+void posliDotazy()
+{ posliUbx(0x0A, 0x04, 0, 0);    // MON-VER: verze FW a modul
+  posliUbx(0x06, 0x00, 1, 1); }  // CFG-PRT pro UART1: baud a protokoly
+
+// ---------------- příjem ----------------
+void bajt(byte c)
+{ if (cBajty < 65535U) cBajty++;
+  if (vzorekCil != NULL)
+  { if (!vzorekDolar && c == '$') { vzorekDolar = true; vzorekPoz = 0; }
+    if (vzorekPoz < VZOREK_DELKA)
+    { vzorekCil[vzorekPoz++] = (c >= 32 && c < 127) ? (char)c : '.';
+      vzorekCil[vzorekPoz] = '\0'; } }
+  bool bylUbx = (ubxStav >= 2);
+  ubxBajt(c);
+  if (!bylUbx && ubxStav < 2) nmeaBajt((char)c); }
+
+void ctiGps() { while (Serial.available()) bajt((byte)Serial.read()); }
+
+void otevri(uint32_t b)
+{ Serial.end();
+  Serial.begin(b);
+  delay(5);
+  while (Serial.available()) Serial.read();
+  delka = 0; vRadku = false; ubxStav = 0;
+  cBajty = 0; cNmea = 0; cUbx = 0; cChyby = 0; }
+
+void nulujHodnoty()
+{ rmcStatus = '-'; utc[0] = '\0'; datum[0] = '\0'; kmh = -1.0;
+  kvalita = '-'; satPouz = 255; hdop[0] = '\0'; fixTyp = '-';
+  for (byte i = 0; i < 4; i++) vidim[i] = 255;
+  typyMaska = 0; sw[0] = '\0'; modul[0] = '\0';
+  verOk = false; prtOk = false; acks = 0; naks = 0;
+  zBajty = 0; zNmea = 0; zUbx = 0; zChyby = 0; casRmc = 0;
+  gpsCs0 = -1; dGpsCs = 0; dMs = 0; }
+
+// ---------------- D0 jako GPIO ----------------
+void zmerD0()
+{ Serial.end();
+  pinMode(0, INPUT);
+  delay(5);
+  byte posl = digitalRead(0);
+  uint16_t hrany = 0;
+  unsigned long t0 = millis();
+  while (millis() - t0 < 1100UL)
+  { byte v = digitalRead(0);
+    if (v != posl) { if (hrany < 65535U) hrany++; posl = v; } }
+  d0Hrany = hrany;
+  d0Uroven = digitalRead(0); }
+
+// ---------------- displej ----------------
+const byte FONT_Y0 = 6;   // baseline řádku 0, další po 8 px
+void radekXY(byte r) { u8g2.setCursor(0, FONT_Y0 + 8 * r); }
+
+void tiskni2(const char *s, byte od)   // 2 znaky z řetězce
+{ if (strlen(s) >= (byte)(od + 2)) { u8g2.print(s[od]); u8g2.print(s[od + 1]); }
+  else u8g2.print(F("--")); }
+
+void tiskniProto(uint16_t m)
+{ if (m & 0x01) u8g2.print('U');
+  if (m & 0x02) u8g2.print('N');
+  if (m & 0x24) u8g2.print('R');
+  if (!(m & 0x27)) u8g2.print('-'); }
+
+void tiskniVidim(byte v) { if (v == 255) u8g2.print('-'); else u8g2.print(v); }
+
+void kresliSken(byte aktualni)
+{ u8g2.firstPage();
+  do
+  { u8g2.setFont(u8g2_font_5x7_tr);
+    radekXY(0);
+    u8g2.print(F("DIAG " DIAG_VERZE " D0:"));
+    u8g2.print(d0Uroven ? 'H' : 'L');
+    u8g2.print(F(" hran "));
+    u8g2.print(d0Hrany);
+
+    radekXY(1);
+    if (aktualni < POCET_BAUDU) { u8g2.print(F("zkousim ")); u8g2.print(baud(aktualni)); u8g2.print(F(" Bd")); }
+    else                        { u8g2.print(F("NIC! kabel/TX-RX/napaj.")); }
+
+    for (byte i = 0; i < POCET_BAUDU; i++)
+    { radekXY(2 + i);
+      uint32_t b = baud(i);
+      if (b < 100000UL) u8g2.print(' ');
+      if (b < 10000UL) u8g2.print(' ');
+      u8g2.print(b);
+      if (testovano & (1 << i))
+      { u8g2.print(F(" B")); u8g2.print(sken[i].bajty);
+        u8g2.print(F(" N")); u8g2.print(sken[i].nmea);
+        u8g2.print(F(" U")); u8g2.print(sken[i].ubx);
+        u8g2.print(F(" E")); u8g2.print(sken[i].chyby); }
+      else u8g2.print(F(" -")); }
+  }
+  while (u8g2.nextPage()); }
+
+void kresliLive()
+{ stridani = !stridani;
+  u8g2.firstPage();
+  do
+  { ctiGps();   // mezi stránkami, ať nepřeteče RX buffer
+    u8g2.setFont(u8g2_font_5x7_tr);
+
+    // 0: baud a provoz za sekundu
+    radekXY(0);
+    u8g2.print(aktBaud);
+    u8g2.print(F(" N")); u8g2.print(zNmea);
+    u8g2.print(F(" U")); u8g2.print(zUbx);
+    u8g2.print(F(" E")); u8g2.print(zChyby);
+    u8g2.print(F(" B")); u8g2.print(zBajty);
+
+    // 1: RMC status, UTC čas, datum
+    radekXY(1);
+    u8g2.print(F("RMC ")); u8g2.print(rmcStatus); u8g2.print(' ');
+    tiskni2(utc, 0); u8g2.print(':'); tiskni2(utc, 2); u8g2.print(':'); tiskni2(utc, 4);
+    u8g2.print(' ');
+    tiskni2(datum, 0); u8g2.print('.'); tiskni2(datum, 2); u8g2.print('.'); tiskni2(datum, 4);
+
+    // 2: fix
+    radekXY(2);
+    u8g2.print(F("FIX")); u8g2.print(fixTyp);
+    u8g2.print(F(" q")); u8g2.print(kvalita);
+    u8g2.print(F(" sat ")); tiskniVidim(satPouz);
+    u8g2.print(F(" hdop ")); u8g2.print(hdop[0] ? hdop : "-");
+
+    // 3: satelity v dohledu
+    radekXY(3);
+    u8g2.print(F("vid GP")); tiskniVidim(vidim[0]);
+    u8g2.print(F(" GL")); tiskniVidim(vidim[1]);
+    u8g2.print(F(" GA")); tiskniVidim(vidim[2]);
+    u8g2.print(F(" GB")); tiskniVidim(vidim[3]);
+
+    // 4: rychlost a stáří RMC
+    radekXY(4);
+    u8g2.print(F("v "));
+    if (kmh >= 0) u8g2.print(kmh, 1); else u8g2.print('-');
+    u8g2.print(F("km/h RMC "));
+    if (casRmc == 0) u8g2.print(F("nikdy"));
+    else { u8g2.print((millis() - casRmc) / 1000.0, 1); u8g2.print('s'); }
+
+    // 5: typy vět
+    radekXY(5);
+    for (byte i = 0; i < POCET_TYPU; i++)
+    { if (typyMaska & (1 << i))
+      { u8g2.print((char)pgm_read_byte(&TYPY[i * 3]));
+        u8g2.print((char)pgm_read_byte(&TYPY[i * 3 + 1]));
+        u8g2.print((char)pgm_read_byte(&TYPY[i * 3 + 2]));
+        u8g2.print(' '); } }
+    if (typyMaska & (1 << POCET_TYPU)) u8g2.print('+');
+    if (typyMaska == 0) u8g2.print(F("zadne NMEA vety"));
+
+    // 6: verze FW / modul (střídá se)
+    radekXY(6);
+    if (!verOk) u8g2.print(F("MON-VER: bez odpovedi"));
+    else if (stridani || !modul[0]) { u8g2.print(F("SW ")); u8g2.print(sw); }
+    else { u8g2.print(F("MOD ")); u8g2.print(modul); }
+
+    // 7: nastavení portu v modulu + ACK/NAK
+    radekXY(7);
+    if (!prtOk) u8g2.print(F("CFG-PRT: bez odpovedi"));
+    else
+    { u8g2.print(F("PRT ")); u8g2.print(prtBaud);
+      u8g2.print(F(" i:")); tiskniProto(prtIn);
+      u8g2.print(F(" o:")); tiskniProto(prtOut); }
+    u8g2.print(F(" A")); u8g2.print(acks);
+    u8g2.print(F("N")); u8g2.print(naks);
+  }
+  while (u8g2.nextPage()); }
+
+void kresliRaw()
+{ u8g2.firstPage();
+  do
+  { u8g2.setFont(u8g2_font_5x7_tr);
+    radekXY(0);
+    u8g2.print(F("RAW " DIAG_VERZE " - surova data:"));
+    for (byte i = 0; i < POCET_BAUDU; i++)
+    { radekXY(2 + i);
+      uint32_t b = baud(i);
+      if (b < 100000UL) u8g2.print(' ');
+      if (b < 10000UL) u8g2.print(' ');
+      u8g2.print(b);
+      u8g2.print(' ');
+      u8g2.print(vzorek[i]); }
+  }
+  while (u8g2.nextPage()); }
+
+// ---------------- měření bitů na D0 (Timer1, 0,5 us/tik) ----------------
+byte hist[128];                     // histogram délek pulzů, bin = 2 us
+uint16_t bitPulzu = 0, bitGlitch = 0, klidH = 0, klidL = 0, nL = 0, nH = 0;
+uint32_t sumL = 0, sumH = 0;
+byte modBin = 0;
+
+// pruchod 0 = histogram + klid, 1 = průměr délek v okně odT..doT (tiky)
+void merPulzy(byte pruchod, uint16_t odT, uint16_t doT)
+{ uint8_t sreg = SREG;
+  cli();
+  uint8_t t1a = TCCR1A, t1b = TCCR1B;
+  TCCR1A = 0;
+  TCCR1B = _BV(CS11);               // /8 -> 0,5 us při 16 MHz
+  TCNT1 = 0;
+  TIFR1 = _BV(TOV1);
+  byte posl = PIND & 1;
+  uint16_t tPosl = TCNT1;
+  byte ovf = 0, ovfCelkem = 0;
+  uint16_t pulzu = 0;
+
+  while (ovfCelkem < 61 && pulzu < 4000)      // max ~2 s
+  { if (TIFR1 & _BV(TOV1)) { TIFR1 = _BV(TOV1); if (ovf < 2) ovf++; ovfCelkem++; }
+    byte v = PIND & 1;
+    if (v != posl)
+    { uint16_t ted = TCNT1;
+      bool dlouhy = (ovf > 1) || (ovf == 1 && ted >= tPosl);
+      uint16_t w = ted - tPosl;
+      if (dlouhy || w > 4000)                 // > 2 ms = klid mezi dávkami
+      { if (pruchod == 0) { if (posl) klidH++; else klidL++; } }
+      else if (w < 40)                        // < 20 us = zákmit
+      { if (pruchod == 0) bitGlitch++; }
+      else
+      { pulzu++;
+        if (pruchod == 0)
+        { byte bin = w / 4;
+          if (bin < 128 && hist[bin] < 255) hist[bin]++; }
+        else if (w >= odT && w <= doT)
+        { if (posl) { sumH += w; nH++; } else { sumL += w; nL++; } } }
+      posl = v; tPosl = ted; ovf = 0; } }
+
+  if (pruchod == 0) bitPulzu = pulzu;
+  TCCR1A = t1a; TCCR1B = t1b;
+  SREG = sreg; }
+
+void merBity()
+{ Serial.end();
+  pinMode(0, INPUT);
+  memset(hist, 0, sizeof(hist));
+  bitGlitch = 0; klidH = 0; klidL = 0;
+  sumL = 0; sumH = 0; nL = 0; nH = 0;
+  merPulzy(0, 0, 0);
+
+  // nejkratší výrazný vrchol = 1 bit
+  byte maxV = 0;
+  for (byte i = 10; i < 128; i++) if (hist[i] > maxV) maxV = hist[i];
+  modBin = 0;
+  for (byte i = 10; i < 128; i++)
+  { if (hist[i] >= 3 && hist[i] >= (uint16_t)maxV * 3 / 10)
+    { byte nej = i;
+      for (byte j = i; j < i + 4 && j < 128; j++) if (hist[j] > hist[nej]) nej = j;
+      modBin = nej;
+      break; } }
+
+  if (modBin)
+  { uint16_t stred = modBin * 4 + 2;
+    merPulzy(1, (uint32_t)stred * 85 / 100, (uint32_t)stred * 115 / 100); } }
+
+void tiskniUs(uint32_t sum, uint16_t n)       // průměr tiků -> us s 1 des. místem
+{ if (n == 0) { u8g2.print('-'); return; }
+  uint32_t x10 = sum * 5 / n;
+  u8g2.print(x10 / 10); u8g2.print('.'); u8g2.print(x10 % 10); u8g2.print(F("us")); }
+
+void kresliText(const __FlashStringHelper *t)
+{ u8g2.firstPage();
+  do { u8g2.setFont(u8g2_font_5x7_tr); radekXY(3); u8g2.print(t); }
+  while (u8g2.nextPage()); }
+
+void kresliBit()
+{ u8g2.firstPage();
+  do
+  { u8g2.setFont(u8g2_font_5x7_tr);
+    radekXY(0);
+    u8g2.print(F("BIT " DIAG_VERZE " pulzu ")); u8g2.print(bitPulzu);
+    u8g2.print(F(" gl ")); u8g2.print(bitGlitch);
+
+    radekXY(1);
+    u8g2.print(F("klid H:")); u8g2.print(klidH);
+    u8g2.print(F(" L:")); u8g2.print(klidL);
+    if (klidL > klidH) u8g2.print(F(" INVERZE?"));
+
+    radekXY(2);
+    u8g2.print(F("1 bit ~ "));
+    if (modBin) { u8g2.print(modBin * 2); u8g2.print(F("-")); u8g2.print(modBin * 2 + 2); u8g2.print(F("us")); }
+    else u8g2.print(F("nenalezen"));
+
+    radekXY(3); u8g2.print(F("L: ")); tiskniUs(sumL, nL); u8g2.print(F(" n")); u8g2.print(nL);
+    radekXY(4); u8g2.print(F("H: ")); tiskniUs(sumH, nH); u8g2.print(F(" n")); u8g2.print(nH);
+
+    radekXY(5);
+    u8g2.print(F("=> "));
+    if (nL + nH) { u8g2.print((uint32_t)(2000000ULL * (nL + nH) / (sumL + sumH))); u8g2.print(F(" Bd")); }
+    else u8g2.print('-');
+
+    radekXY(6); u8g2.print(F("F_CPU ")); u8g2.print((uint32_t)F_CPU);
+    radekXY(7); u8g2.print(F("9600Bd = 104.2us"));
+  }
+  while (u8g2.nextPage()); }
+
+void tiskniHex(byte b)
+{ const char *h = "0123456789ABCDEF";
+  u8g2.print(h[b >> 4]); u8g2.print(h[b & 0x0F]); }
+
+void kresliClk()
+{ u8g2.firstPage();
+  do
+  { ctiGps();
+    u8g2.setFont(u8g2_font_5x7_tr);
+
+    radekXY(0);
+    u8g2.print(F("CLK " DIAG_VERZE " F_CPU ")); u8g2.print((uint32_t)F_CPU);
+
+    radekXY(1);
+    u8g2.print(F("sig ")); tiskniHex(sig0); tiskniHex(sig1); tiskniHex(sig2);
+    if (sig2 == 0x16) u8g2.print(F(" =328PB"));
+    else if (sig2 == 0x0F) u8g2.print(F(" =328P"));
+    else if (sig2 == 0x14) u8g2.print(F(" =328"));
+    else u8g2.print(F(" =?"));
+
+    radekXY(2);
+    u8g2.print(F("L:")); tiskniHex(fuseL);
+    u8g2.print(F(" H:")); tiskniHex(fuseH);
+    u8g2.print(F(" E:")); tiskniHex(fuseE);
+    u8g2.print(F(" PR:")); tiskniHex(clkpr0);
+
+    // CKSEL3..0 (0 = naprogramováno)
+    radekXY(3);
+    byte ck = fuseL & 0x0F;
+    if (ck == 0x00) u8g2.print(F("EXT. HODINY (pin XTAL1)"));
+    else if (ck == 0x02) u8g2.print(F("INTERNI RC 8MHz!"));
+    else if (ck == 0x03) u8g2.print(F("INTERNI 128kHz!"));
+    else if (ck == 0x04 || ck == 0x05) u8g2.print(F("krystal 32kHz!"));
+    else if (ck == 0x06 || ck == 0x07) u8g2.print(F("krystal FULL SWING"));
+    else if (ck >= 0x08)
+    { u8g2.print(F("krystal LOW POWER "));
+      byte r = (ck >> 1) & 0x07;
+      if (r == 4) u8g2.print(F(".4-.9M"));
+      else if (r == 5) u8g2.print(F(".9-3M"));
+      else if (r == 6) u8g2.print(F("3-8M"));
+      else u8g2.print(F("8-16M")); }
+    else u8g2.print(F("CKSEL rezerva?"));
+
+    radekXY(4);
+    u8g2.print(F("CKDIV8:")); u8g2.print((fuseL & 0x80) ? F("ne") : F("ANO!"));
+    u8g2.print(F(" CKOUT:")); u8g2.print((fuseL & 0x40) ? F("ne") : F("ano"));
+    u8g2.print(F(" SUT:")); u8g2.print((fuseL >> 4) & 0x03);
+
+    radekXY(5);
+    u8g2.print(F("OSCCAL:")); tiskniHex(osccal0);
+    if (sig2 == 0x16)
+    { u8g2.print(F(" CFD:")); u8g2.print((fuseE & 0x08) ? F("vyp") : F("zap"));
+      u8g2.print(F(" XFD:")); tiskniHex(xfdcsr0); }
+
+    radekXY(6);
+    u8g2.print(F("GPS mereni "));
+    if (gpsCs0 < 0) u8g2.print(F("ceka na cas"));
+    else { u8g2.print(dGpsCs / 100); u8g2.print(F(" s")); }
+
+    radekXY(7);
+    if (dGpsCs >= 1000)
+    { uint32_t khz = (uint32_t)(((uint64_t)(F_CPU / 1000UL) * dMs) / ((uint32_t)dGpsCs * 10UL));
+      uint32_t pct10 = (uint32_t)((uint64_t)dMs * 100UL / (uint32_t)dGpsCs);
+      u8g2.print(F("takt ")); u8g2.print(khz); u8g2.print(F("kHz "));
+      u8g2.print(pct10 / 10); u8g2.print('.'); u8g2.print(pct10 % 10); u8g2.print('%'); }
+    else u8g2.print(F("takt: meri se (10 s+)"));
+  }
+  while (u8g2.nextPage()); }
+
+// ---------------- sken ----------------
+void skenuj()
+{ testovano = 0;
+  kresliSken(0);
+  zmerD0();
+  for (byte i = 0; i < POCET_BAUDU; i++)
+  { kresliSken(i);
+    otevri(baud(i));
+    vzorek[i][0] = '\0'; vzorekPoz = 0; vzorekDolar = false; vzorekCil = vzorek[i];
+    posliDotazy();
+    unsigned long t0 = millis();
+    while (millis() - t0 < SKEN_MS) ctiGps();
+    vzorekCil = NULL;
+    sken[i].bajty = cBajty; sken[i].nmea = cNmea; sken[i].ubx = cUbx; sken[i].chyby = cChyby;
+    testovano |= (1 << i);
+    if (cNmea || cUbx) { baudIdx = i; aktBaud = baud(i); return; } }
+  kresliSken(255);
+  delay(4000);
+  kresliRaw();
+  delay(6000);
+  kresliText(F("merim bity na D0..."));
+  merBity();
+  kresliBit();
+  delay(8000);
+
+  // Zkusit naměřený baud (vyrovná špatný takt MCU).
+  if (nL + nH)
+  { uint32_t mer = (uint32_t)(2000000ULL * (nL + nH) / (sumL + sumH));
+    kresliText(F("zkousim namereny baud"));
+    otevri(mer);
+    posliDotazy();
+    unsigned long t0 = millis();
+    while (millis() - t0 < 2000UL) ctiGps();
+    if (cNmea || cUbx) { baudIdx = 254; aktBaud = mer; } } }
+
+// ---------------- setup / loop ----------------
+void setup()
+{ MCUSR = 0;
+  wdt_disable();
+  nactiTakt();          // fuse a registry hned po startu
+  nastavHeartbeat();
+  i2cBusClear();
+  u8g2.begin();
+  kresliClk();          // fuse ukázat i bez GPS
+  delay(6000); }
+
+void loop()
+{ static unsigned long casOkna = 0, casDotazu = 0;
+
+  if (baudIdx == 255)
+  { skenuj();
+    if (baudIdx == 255) return;
+    otevri(aktBaud);
+    nulujHodnoty();
+    casPlatne = millis();
+    casDotazu = millis() - DOTAZ_MS;   // zeptat se hned
+    casOkna = millis(); }
+
+  ctiGps();
+  unsigned long ted = millis();
+
+  if (ted - casDotazu >= DOTAZ_MS) { casDotazu = ted; posliDotazy(); }
+
+  if (ted - casOkna >= 1000UL)
+  { static byte okno = 0;
+    casOkna = ted;
+    zBajty = cBajty; zNmea = cNmea; zUbx = cUbx; zChyby = cChyby;
+    cBajty = 0; cNmea = 0; cUbx = 0; cChyby = 0;
+    okno++;
+    if ((okno / 4) & 1) kresliClk(); else kresliLive(); }
+
+  if (millis() - casPlatne > LIVE_TIMEOUT_MS) baudIdx = 255;   // ztráta -> znova sken
+}

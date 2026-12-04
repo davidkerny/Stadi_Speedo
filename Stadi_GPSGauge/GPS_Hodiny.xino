@@ -1,0 +1,672 @@
+// ============================================================
+//  GPS HODINY v1
+//  Na displeji jen hodiny velkými číslicemi: místní čas (SEČ/SELČ sám).
+//
+//  Deska Stadi Spído: ATmega328PB (MiniCore, 16 MHz external, LTO zapnuté),
+//  OLED 1.3" SH1106 (Laskakit) na I2C, GPS u-blox (NEO-M8N) na D0/D1.
+//
+//  Převzato z GPSGauge V1.7 (ověřené):
+//   - takt MCU se měří proti času z GPS (oscilátor na desce kmitá ~14,6 MHz
+//     a ujíždí); faktor je v EEPROM na stejném místě jako u budíku,
+//     takže si budík a hodiny kalibraci předávají
+//   - baud UARTu = 9600 / takt; když GPS mlčí, změří se baud přímo na D0
+//   - modul dostane konfiguraci: jen RMC, 1x za sekundu; když se restartuje
+//     a začne posílat vypnuté věty, dostane ji znovu
+//   - čas se počítá i se zlomkem sekundy a zpožděním věty; displej se
+//     překreslí hned, jak se změní sekunda
+//   - bez GPS běží hodiny z kalibrovaného taktu MCU ještě 10 min, pak --:--:--
+//   - I2C bus clear, watchdog, kontrola napětí před zápisem do EEPROM
+// ============================================================
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "U8g2lib.h"
+#include <EEPROM.h>
+#include <avr/wdt.h>
+
+const char VERZE[] = "GPS hodiny v1";
+
+// ============================================================
+// 1) NASTAVENÍ
+// ============================================================
+
+// --- Displej ---
+#define OLED_LASKAKIT 1                    // 1 = Laskakit 1.3" (SH1106), 0 = 0.96" (SSD1306)
+#if OLED_LASKAKIT
+U8G2_SH1106_128X64_NONAME_2_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+#else
+U8G2_SSD1306_128X64_NONAME_2_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+#endif
+
+// --- Hodiny ---
+#define SEKUNDY 1                          // 1 = HH:MM:SS (číslice 28 px), 0 = HH:MM (číslice 42 px)
+const int8_t CASOVA_ZONA_H = 1;            // SEČ = UTC+1
+#define LETNI_CAS_EU 1                     // letní čas: poslední neděle v březnu a říjnu, 01:00 UTC
+const unsigned long BEZ_GPS_MAX_MS = 600000UL; // bez GPS běží hodiny z taktu MCU ještě 10 min, pak pomlčky
+const byte GPS_ZPOZDENI_CS = 12;           // RMC dorazí cca 0,12 s po začátku sekundy (výpočet + přenos)
+
+// Písmo a rozložení (číslice logisoso jsou všechny stejně široké, takže se čas nehýbe).
+#if SEKUNDY
+#define CAS_FONT u8g2_font_logisoso28_tn   // "88:88:88" = přesně 128 px
+const byte CAS_CISLICE = 18;               // šířka číslice
+const byte CAS_DVOJTECKA = 10;             // šířka dvojtečky
+const int CAS_X = 0;
+const int CAS_Y = 46;                      // baseline: číslice 28 px na řádcích 18-45 (svisle na střed)
+#else
+#define CAS_FONT u8g2_font_logisoso42_tn   // "88:88" = 123 px
+const byte CAS_CISLICE = 27;
+const byte CAS_DVOJTECKA = 15;
+const int CAS_X = 2;
+const int CAS_Y = 53;                      // číslice 42 px na řádcích 11-52
+#endif
+
+// --- GPS modul ---
+#define GPS_MODUL_M8   8                   // NEO-M8N apod. (UBX-CFG-MSG + CFG-RATE)
+#define GPS_MODUL_M10  10                  // u-blox M10 (UBX-CFG-VALSET)
+#define GPS_MODUL      GPS_MODUL_M8
+const unsigned long GPS_BAUD_MODULU = 9600UL;     // tovární baud modulu
+const unsigned long GPS_TIMEOUT_MS = 2000UL;      // tak dlouho bez věty = ztráta spojení
+const unsigned long GPS_AUTOBAUD_MS = 4000UL;     // bez dat tak dlouho -> změřit baud na D0
+const unsigned long GPS_AUTOBAUD_MAX_MS = 60000UL; // při opakovaném neúspěchu prodlužovat až sem
+const unsigned long GPS_REKONFIGURACE_MS = 30000UL; // vypnuté věty zas chodí -> konfigurace znovu, max. 1x za 30 s
+const byte GPS_RADEK_MAX = 100;            // max. délka věty NMEA (norma 82)
+
+// --- Kalibrace taktu (stejné místo a formát jako GPSGauge -> sdílí se) ---
+const int KALIB_ADR = 512;                 // EEPROM: A5, faktor*10000 (uint16), kontrola
+const long KALIB_OKNO_CS = 6000L;          // měřicí okno 60 s času GPS
+const float KALIB_MIN = 0.85;              // rozumný rozsah faktoru taktu
+const float KALIB_MAX = 1.15;
+const float KALIB_PRAH_ZAPISU = 0.01;      // do EEPROM jen při změně > 1 %
+const long MIN_VCC_PRO_ZAPIS_MV = 3400L;   // při nižším napětí do EEPROM nezapisovat
+
+// ============================================================
+// 2) STAV PROGRAMU
+// ============================================================
+
+float taktFaktor = 1.0;                    // skutečný takt / 16 MHz (z GPS; 1.0 = neznámý)
+float taktFaktorUlozeny = 1.0;
+long kalibZacatekCs = -1;                  // začátek měřicího okna: čas GPS (setiny s)
+unsigned long kalibZacatekMs = 0;          //                        millis()
+
+unsigned long gpsAktBaud = 9600UL;         // baud, na kterém je teď otevřený Serial
+unsigned long gpsPosledniAutobaudMs = 0;
+unsigned long gpsAutobaudInterval = GPS_AUTOBAUD_MS;
+bool gpsKomunikuje = false;                // chodí platné věty NMEA
+bool gpsKonfigurovano = false;             // UBX konfigurace už byla poslána
+unsigned long gpsCasKonfiguraceMs = 0;     // millis() posledního poslání konfigurace
+unsigned long gpsCasPosledniVetyMs = 0;    // millis() poslední platné věty (0 = nikdy)
+unsigned long gpsCasPoslednihoBajtuMs = 0; // millis() posledního bajtu z UARTu, i nesmyslného (0 = nikdy)
+
+byte gpsCasH = 0, gpsCasM = 0, gpsCasS = 0;   // UTC z poslední RMC
+byte gpsCasSetiny = 0;                        // setiny sekundy z RMC
+byte gpsDen = 0, gpsMesic = 0, gpsRok = 0;    // datum z RMC (rok 2000+)
+unsigned long gpsCasPrijatMs = 0;             // millis() příjmu času (0 = nikdy)
+
+char gpsRadek[GPS_RADEK_MAX];              // právě skládaná věta (bez '$')
+byte gpsDelka = 0;
+bool gpsVRadku = false;
+
+long zobrazeno = -2;                       // naposledy vykreslený čas v s (-1 = pomlčky, -2 = nic)
+unsigned long vykreslenoMs = 0;
+
+// ============================================================
+// 3) NAPÁJENÍ (Vcc) - před zápisem do EEPROM
+// ============================================================
+
+long nactiNapetiVcc()
+{  // Na 328PB čteme interní bandgap vůči Vcc.
+  ADCSRB &= ~(1 << 5);
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  delayMicroseconds(500);
+  ADCSRA |= _BV(ADSC);
+  while (bit_is_set(ADCSRA, ADSC));
+  uint16_t vysledekAdc = ADC;
+  const long VCC_KALIBRACNI_KONSTANTA = 1125300L;
+  return VCC_KALIBRACNI_KONSTANTA / vysledekAdc;}
+
+// ============================================================
+// 4) KALIBRACE TAKTU MCU (proti času z GPS)
+// ============================================================
+// millis() i UART počítají s F_CPU = 16 MHz. Když oscilátor kmitá jinak,
+// je všechno o stejný poměr mimo. Ten poměr (taktFaktor) se měří proti GPS.
+
+byte kalibKontrola(uint16_t h) { return (byte)(~((h & 0xFF) ^ (h >> 8))); }
+
+void nactiKalibraci()
+{ byte magic = EEPROM.read(KALIB_ADR);
+  uint16_t h = 0;
+  EEPROM.get(KALIB_ADR + 1, h);
+  byte kontrola = EEPROM.read(KALIB_ADR + 3);
+  float f = h / 10000.0;
+  if (magic == 0xA5 && kontrola == kalibKontrola(h) && f >= KALIB_MIN && f <= KALIB_MAX)
+  { taktFaktor = f; }
+  taktFaktorUlozeny = taktFaktor; }
+
+void ulozKalibraci()
+{
+#if KONTROLA_NAPETI_ZAPNUTA
+  if (nactiNapetiVcc() < MIN_VCC_PRO_ZAPIS_MV) { return; }
+#endif
+  uint16_t h = (uint16_t)(taktFaktor * 10000.0 + 0.5);
+  EEPROM.update(KALIB_ADR, 0xA5);
+  EEPROM.put(KALIB_ADR + 1, h);
+  EEPROM.update(KALIB_ADR + 3, kalibKontrola(h));
+  taktFaktorUlozeny = taktFaktor; }
+
+// Baud pro Serial.begin(), aby skutečná rychlost UARTu byla GPS_BAUD_MODULU.
+unsigned long gpsBaudSKorekci() { return (unsigned long)(GPS_BAUD_MODULU / taktFaktor + 0.5); }
+
+void gpsOtevriUart(unsigned long baud)
+{ Serial.end();
+  Serial.begin(baud);
+  gpsAktBaud = baud;
+  gpsDelka = 0;
+  gpsVRadku = false; }
+
+// Volá parser pro každý RMC. cs = čas GPS v setinách s od půlnoci (-1 = neznámý).
+void kalibrujTakt(bool maFix, long cs)
+{ if (!maFix || cs < 0) { return; }
+  unsigned long ted = millis();
+  if (kalibZacatekCs < 0) { kalibZacatekCs = cs; kalibZacatekMs = ted; return; }
+
+  long d = cs - kalibZacatekCs;
+  if (d < 0) { d += 8640000L; }                    // přes půlnoc
+  unsigned long m = ted - kalibZacatekMs;
+  if (d < KALIB_OKNO_CS)
+  { if (m > 300000UL) { kalibZacatekCs = cs; kalibZacatekMs = ted; }   // čas GPS stojí = nesmysl
+    return; }
+
+  float f = (float)m / ((float)d * 10.0);         // ms MCU / ms GPS
+  kalibZacatekCs = cs;                             // další okno
+  kalibZacatekMs = ted;
+  if (f < KALIB_MIN || f > KALIB_MAX) { return; }  // skok času v modulu apod.
+
+  taktFaktor = f;
+  if (fabs(taktFaktor - taktFaktorUlozeny) > KALIB_PRAH_ZAPISU) { ulozKalibraci(); }
+
+  // Takt ujel -> UART přenastavit dřív, než se spojení rozpadne.
+  unsigned long idealni = gpsBaudSKorekci();
+  unsigned long rozdil = (idealni > gpsAktBaud) ? idealni - gpsAktBaud : gpsAktBaud - idealni;
+  if (rozdil > gpsAktBaud / 100UL) { gpsOtevriUart(idealni); }
+}
+
+// ============================================================
+// 5) GPS - KONFIGURACE MODULU (UBX)
+// ============================================================
+// Modul po zapnutí jede 1 Hz a posílá všechny věty. Hodinám stačí RMC
+// 1x za sekundu (jen do RAM modulu, po každém startu znovu).
+
+// Pošle jednu UBX zprávu (synchronizace, hlavička, data, kontrolní součet).
+void gpsPosliUbx(byte trida, byte id, const uint8_t *data, byte delka)
+{
+  wdt_reset();
+
+  uint8_t hlavicka[4] = { trida, id, delka, 0 };   // délka dat LSB, MSB
+  uint8_t ckA = 0, ckB = 0;
+
+  Serial.write(0xB5);
+  Serial.write(0x62);
+  for (byte i = 0; i < 4; i++)     { Serial.write(hlavicka[i]); ckA += hlavicka[i]; ckB += ckA; }
+  for (byte i = 0; i < delka; i++) { Serial.write(data[i]);     ckA += data[i];     ckB += ckA; }
+  Serial.write(ckA);
+  Serial.write(ckB);
+
+  Serial.flush();
+  delay(10);
+}
+
+#if GPS_MODUL == GPS_MODUL_M8
+
+// UBX-CFG-MSG krátká forma: věta (třída 0xF0) každé N-té měření na tomto portu, 0 = vypnout.
+void gpsNastavVetuM8(byte idVety, byte delitel)
+{
+  uint8_t data[3] = { 0xF0, idVety, delitel };
+  gpsPosliUbx(0x06, 0x01, data, 3);
+}
+
+void gpsKonfiguruj()
+{
+  gpsNastavVetuM8(0x00, 0);              // GGA vyp
+  gpsNastavVetuM8(0x01, 0);              // GLL vyp
+  gpsNastavVetuM8(0x02, 0);              // GSA vyp
+  gpsNastavVetuM8(0x03, 0);              // GSV vyp
+  gpsNastavVetuM8(0x05, 0);              // VTG vyp
+  gpsNastavVetuM8(0x04, 1);              // RMC každé měření
+
+  // UBX-CFG-RATE: měření 1000 ms, navRate 1, timeRef 1 (GPS čas -> měření na celé sekundy)
+  uint8_t data[6] = { 0xE8, 0x03, 1, 0, 1, 0 };
+  gpsPosliUbx(0x06, 0x08, data, 6);
+}
+
+#elif GPS_MODUL == GPS_MODUL_M10
+
+// UBX-CFG-VALSET (vrstva RAM) s jedním klíčem a hodnotou o velikosti 1 nebo 2 bajty.
+void gpsNastavKlic(uint32_t klic, uint16_t hodnota, byte velikost)
+{
+  uint8_t data[10];
+  byte n = 0;
+  data[n++] = 0;                         // verze
+  data[n++] = 0x01;                      // vrstva: RAM
+  data[n++] = 0;                         // rezervováno
+  data[n++] = 0;
+  for (byte i = 0; i < 4; i++) { data[n++] = (klic >> (8 * i)) & 0xFF; }
+  for (byte i = 0; i < velikost; i++) { data[n++] = (hodnota >> (8 * i)) & 0xFF; }
+  gpsPosliUbx(0x06, 0x8A, data, n);
+}
+
+void gpsKonfiguruj()
+{
+  gpsNastavKlic(0x209100bbUL, 0, 1);     // CFG-MSGOUT-NMEA_ID_GGA_UART1 vyp
+  gpsNastavKlic(0x209100caUL, 0, 1);     // GLL vyp
+  gpsNastavKlic(0x209100c0UL, 0, 1);     // GSA vyp
+  gpsNastavKlic(0x209100c5UL, 0, 1);     // GSV vyp
+  gpsNastavKlic(0x209100b1UL, 0, 1);     // VTG vyp
+  gpsNastavKlic(0x209100acUL, 1, 1);     // RMC každé měření
+  gpsNastavKlic(0x30210001UL, 1000, 2);  // CFG-RATE-MEAS = 1000 ms
+}
+
+#endif
+
+// ============================================================
+// 6) GPS - PŘÍJEM A PARSER NMEA
+// ============================================================
+
+// Vrátí začátek aktuálního pole a posune kurzor za čárku. Prázdná pole zachová.
+char *dalsiPole(char **kurzor)
+{
+  static char prazdne[] = "";
+  char *zacatek = *kurzor;
+  if (zacatek == NULL) { return prazdne; }
+
+  char *carka = strchr(zacatek, ',');
+  if (carka != NULL)
+  { *carka = '\0';
+    *kurzor = carka + 1; }
+  else
+  { *kurzor = NULL; }
+  return zacatek;
+}
+
+bool jsouCislice(const char *p, byte n)
+{ for (byte i = 0; i < n; i++) { if (p[i] < '0' || p[i] > '9') { return false; } }
+  return true; }
+
+byte dveCislice(const char *p) { return (p[0] - '0') * 10 + (p[1] - '0'); }
+
+// Jedna hex číslice ('0'-'9', 'A'-'F', 'a'-'f') -> 0-15, jinak 0xFF.
+byte hexCislice(char c)
+{ if (c >= '0' && c <= '9') { return c - '0'; }
+  c |= 0x20;                                     // velké písmeno -> malé
+  if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+  return 0xFF; }
+
+// Čas "hhmmss.ss" a datum "ddmmyy". Prázdné = modul čas ještě nezná -> nic.
+void zpracujGpsCas(const char *cas, const char *datum)
+{ if (strlen(cas) < 6 || strlen(datum) < 6) { return; }
+  if (!jsouCislice(cas, 6) || !jsouCislice(datum, 6)) { return; }
+  gpsCasH = dveCislice(cas);
+  gpsCasM = dveCislice(cas + 2);
+  gpsCasS = dveCislice(cas + 4);
+  gpsCasSetiny = 0;                             // "hhmmss.ss": zlomek sekundy, je-li
+  if (cas[6] == '.' && cas[7] >= '0' && cas[7] <= '9')
+  { gpsCasSetiny = (cas[7] - '0') * 10;
+    if (cas[8] >= '0' && cas[8] <= '9') { gpsCasSetiny += cas[8] - '0'; } }
+  gpsDen = dveCislice(datum);
+  gpsMesic = dveCislice(datum + 2);
+  gpsRok = dveCislice(datum + 4);
+  gpsCasPrijatMs = millis();
+  if (gpsCasPrijatMs == 0) { gpsCasPrijatMs = 1; } }
+
+// "hhmmss.ss" -> setiny sekundy od půlnoci, -1 = neplatné.
+long casNaSetiny(const char *cas)
+{ if (strlen(cas) < 6 || !jsouCislice(cas, 6)) { return -1; }
+  long cs = ((long)dveCislice(cas) * 3600L + dveCislice(cas + 2) * 60L + dveCislice(cas + 4)) * 100L;
+  if (cas[6] == '.' && cas[7] >= '0' && cas[7] <= '9')
+  { cs += (cas[7] - '0') * 10;
+    if (cas[8] >= '0' && cas[8] <= '9') { cs += cas[8] - '0'; } }
+  return cs; }
+
+// Zpracuje jednu kompletní větu (bez '$', bez CR/LF).
+void zpracujNmeaRadek()
+{
+  // Kontrola checksumu: XOR všeho mezi '$' a '*'.
+  char *hvezdicka = strchr(gpsRadek, '*');
+  if (hvezdicka == NULL || strlen(hvezdicka) < 3) { return; }
+
+  byte soucet = 0;
+  for (char *p = gpsRadek; p < hvezdicka; p++) { soucet ^= (byte)*p; }
+
+  byte horni = hexCislice(hvezdicka[1]);
+  byte dolni = hexCislice(hvezdicka[2]);
+  if (horni > 15 || dolni > 15) { return; }                  // nesmysl místo checksumu
+  if (soucet != (byte)((horni << 4) | dolni)) { return; }   // rozbitá věta = zahodit
+
+  *hvezdicka = '\0';
+  gpsCasPosledniVetyMs = millis();   // modul žije
+
+  // První platná věta = modul je vzhůru, teď má smysl ho nakonfigurovat.
+  if (!gpsKonfigurovano)
+  { gpsKonfigurovano = true;
+    gpsKonfiguruj();
+    gpsCasKonfiguraceMs = millis();
+    return; }
+
+  if (strlen(gpsRadek) < 6) { return; }
+  const char *typ = gpsRadek + 2;    // za talkerem (GN, GP, ...): RMC, GGA, ...
+
+  if (typ[0] == 'R' && typ[1] == 'M' && typ[2] == 'C')
+  { char *kurzor = gpsRadek;
+    dalsiPole(&kurzor);                                    // 0 = název věty
+    char *cas = dalsiPole(&kurzor);                        // 1 = UTC čas hhmmss.ss
+    char *status = dalsiPole(&kurzor);                     // 2 = A (fix) / V (bez fixu)
+    for (byte i = 0; i < 6; i++) { dalsiPole(&kurzor); }   // 3-8 = poloha, rychlost, kurz
+    char *datum = dalsiPole(&kurzor);                      // 9 = datum ddmmyy
+
+    zpracujGpsCas(cas, datum);
+    kalibrujTakt(status[0] == 'A', casNaSetiny(cas));
+    return; }
+
+  // Chodí věta, kterou konfigurace vypíná -> modul se restartoval (třeba pokles
+  // napětí) a jede s továrním nastavením. Konfigurace znovu, max. 1x za
+  // GPS_REKONFIGURACE_MS (mezitím doběhnou věty, které měl modul ještě v bufferu).
+  bool vypnutaVeta = (typ[0] == 'G' && typ[1] == 'G' && typ[2] == 'A') ||
+                     (typ[0] == 'G' && typ[1] == 'S' && (typ[2] == 'V' || typ[2] == 'A')) ||
+                     (typ[0] == 'G' && typ[1] == 'L' && typ[2] == 'L') ||
+                     (typ[0] == 'V' && typ[1] == 'T' && typ[2] == 'G');
+  if (vypnutaVeta && millis() - gpsCasKonfiguraceMs > GPS_REKONFIGURACE_MS)
+  { gpsKonfiguruj();
+    gpsCasKonfiguraceMs = millis(); }
+}
+
+// Čte bajty z UARTu a skládá věty. Volat často (loop + mezi stránkami displeje),
+// jinak přeteče 64 B RX buffer.
+void nactiGpsBajty()
+{
+  while (Serial.available())
+  {
+    char c = (char)Serial.read();
+    gpsCasPoslednihoBajtuMs = millis();      // po D0 něco leze (i při špatném baudu)
+
+    if (c == '$')                       // začátek věty (i uprostřed rozbité = nová synchronizace)
+    { gpsDelka = 0;
+      gpsVRadku = true;
+      continue; }
+
+    if (!gpsVRadku) { continue; }
+
+    if (c == '\r' || c == '\n')         // konec věty
+    { gpsVRadku = false;
+      gpsRadek[gpsDelka] = '\0';
+      zpracujNmeaRadek();
+      continue; }
+
+    if (gpsDelka < GPS_RADEK_MAX - 1)
+    { gpsRadek[gpsDelka++] = c; }
+    else
+    { gpsVRadku = false; }              // moc dlouhé = smetí
+  }
+}
+
+// ============================================================
+// 7) SPOJENÍ S GPS: ztráta a autobaud
+// ============================================================
+
+void zkontrolujZtratuGps()
+{ gpsKomunikuje = (gpsCasPosledniVetyMs != 0) &&
+                  (millis() - gpsCasPosledniVetyMs <= GPS_TIMEOUT_MS); }
+
+// --- AUTOBAUD: změří délku bitu na D0 (Timer1) a vrátí baud pro Serial.begin() ---
+// Vrací 0, když se nic rozumného nenaměřilo. Blokuje s vypnutým přerušením max ~2x 1 s,
+// proto se volá jen když GPS nekomunikuje.
+unsigned long gpsZmerBaud()
+{ byte hist[64];                        // histogram délek pulzů, bin = 4 us (při 16 MHz)
+  memset(hist, 0, sizeof(hist));
+  uint32_t suma = 0;
+  uint16_t pocet = 0;
+  uint16_t od = 0, doT = 0;
+
+  for (byte pruchod = 0; pruchod < 2; pruchod++)
+  { if (pruchod == 1)
+    { // nejkratší výrazný vrchol = 1 bit
+      byte maxV = 0;
+      for (byte i = 3; i < 64; i++) { if (hist[i] > maxV) { maxV = hist[i]; } }
+      byte bin = 0;
+      for (byte i = 3; i < 64; i++)
+      { if (hist[i] >= 3 && hist[i] >= (uint16_t)maxV * 3 / 10)
+        { bin = i;
+          for (byte j = i; j < i + 3 && j < 64; j++) { if (hist[j] > hist[bin]) { bin = j; } }
+          break; } }
+      if (bin == 0) { return 0; }
+      uint16_t stred = bin * 8 + 4;     // tiky (0,5 us)
+      od = (uint32_t)stred * 85 / 100;
+      doT = (uint32_t)stred * 115 / 100; }
+
+    wdt_reset();
+    uint8_t sreg = SREG;
+    cli();
+    uint8_t t1a = TCCR1A, t1b = TCCR1B;
+    TCCR1A = 0;
+    TCCR1B = _BV(CS11);                 // F_CPU/8
+    TCNT1 = 0;
+    TIFR1 = _BV(TOV1);
+    byte posl = PIND & 1;
+    uint16_t tPosl = TCNT1;
+    byte ovf = 0, ovfCelkem = 0;
+    uint16_t pulzu = 0;
+
+    while (ovfCelkem < 30 && pulzu < 200)            // max ~1 s
+    { if (TIFR1 & _BV(TOV1)) { TIFR1 = _BV(TOV1); if (ovf < 2) { ovf++; } ovfCelkem++; }
+      byte v = PIND & 1;
+      if (v != posl)
+      { uint16_t ted = TCNT1;
+        bool dlouhy = (ovf > 1) || (ovf == 1 && ted >= tPosl);
+        uint16_t w = ted - tPosl;
+        if (!dlouhy && w >= 40 && w <= 4000)         // 20 us .. 2 ms
+        { pulzu++;
+          if (pruchod == 0)
+          { byte bin = w / 8;
+            if (bin < 64 && hist[bin] < 255) { hist[bin]++; } }
+          else if (w >= od && w <= doT)
+          { suma += w; pocet++; } }
+        posl = v; tPosl = ted; ovf = 0; } }
+
+    TCCR1A = t1a; TCCR1B = t1b;
+    SREG = sreg;
+    wdt_reset(); }
+
+  if (pocet < 20) { return 0; }
+  return (F_CPU / 8UL) * pocet / suma;    // max 2e6 * 200 = 4e8, vejde se do 32 bitů
+}
+
+// Když GPS nekomunikuje: zkusit baud s korekcí, a když ani to ne, změřit ho na D0.
+void gpsHlidejSpojeni()
+{ if (gpsKomunikuje) { gpsAutobaudInterval = GPS_AUTOBAUD_MS; return; }
+
+  unsigned long ted = millis();
+  if (ted - gpsPosledniAutobaudMs < gpsAutobaudInterval) { return; }
+
+  // Leze vůbec něco po D0? Pozná se podle bajtů z UARTu (při špatném baudu chodí
+  // jako smetí), takže se tu nečeká a hodiny se nezadrhnou.
+  bool aktivni = (gpsCasPoslednihoBajtuMs != 0) && (ted - gpsCasPoslednihoBajtuMs < 1500UL);
+
+  unsigned long b = 0;
+  if (aktivni)
+  { Serial.end();
+    b = gpsZmerBaud(); }
+
+  if (b != 0)
+  { // Blízko očekávané hodnoty -> vzít přesnou z kalibrace.
+    unsigned long ocekavany = gpsBaudSKorekci();
+    if (b > ocekavany * 0.97 && b < ocekavany * 1.03) { b = ocekavany; }
+    gpsOtevriUart(b);
+    gpsKonfigurovano = false;            // po obnovení spojení znovu poslat konfiguraci
+    gpsAutobaudInterval = GPS_AUTOBAUD_MS; }
+  else
+  { gpsOtevriUart(gpsBaudSKorekci());
+    gpsAutobaudInterval *= 2;            // GPS asi chybí: zkoušet čím dál méně často
+    if (gpsAutobaudInterval > GPS_AUTOBAUD_MAX_MS) { gpsAutobaudInterval = GPS_AUTOBAUD_MAX_MS; } }
+
+  gpsPosledniAutobaudMs = millis(); }
+
+// ============================================================
+// 8) MÍSTNÍ ČAS
+// ============================================================
+
+// Den v týdnu, 0 = neděle (Sakamoto).
+byte denVTydnu(int rok, byte mesic, byte den)
+{ static const byte t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+  if (mesic < 3) { rok--; }
+  return (rok + rok / 4 - rok / 100 + rok / 400 + t[mesic - 1] + den) % 7; }
+
+// EU: letní čas od poslední neděle v březnu 01:00 UTC do poslední neděle v říjnu 01:00 UTC.
+bool jeLetniCas(int rok, byte mesic, byte den, byte hodinaUtc)
+{ if (mesic < 3 || mesic > 10) { return false; }
+  if (mesic > 3 && mesic < 10) { return true; }
+  byte posledniNedele = 31 - denVTydnu(rok, mesic, 31);   // březen i říjen mají 31 dní
+  if (mesic == 3) { return den > posledniNedele || (den == posledniNedele && hodinaUtc >= 1); }
+  return den < posledniNedele || (den == posledniNedele && hodinaUtc < 1); }
+
+// Místní čas v sekundách od půlnoci, -1 = neznámý (z GPS ještě nepřišel, nebo je moc starý).
+long aktualniCas()
+{ if (gpsCasPrijatMs == 0) { return -1; }
+  unsigned long stariMs = millis() - gpsCasPrijatMs;
+  if (stariMs > BEZ_GPS_MAX_MS) { return -1; }
+
+  long posun = CASOVA_ZONA_H;
+#if LETNI_CAS_EU
+  if (jeLetniCas(2000 + gpsRok, gpsMesic, gpsDen, gpsCasH)) { posun++; }
+#endif
+  // Zlomek z RMC + zpoždění věty + doba od příjmu (millis běží o taktFaktor pomaleji), v setinách.
+  long setiny = gpsCasSetiny + GPS_ZPOZDENI_CS + (long)(stariMs / taktFaktor / 10.0);
+  long s = (long)gpsCasH * 3600L + gpsCasM * 60L + gpsCasS + setiny / 100L + posun * 3600L;
+  s %= 86400L;
+  if (s < 0) { s += 86400L; }
+  return s; }
+
+// ============================================================
+// 9) DISPLEJ
+// ============================================================
+
+// Čas velkými číslicemi na pevných pozicích. s = -1 -> pomlčky.
+void vykresliCas(long s)
+{ char text[9];
+  byte casti[3] = { (byte)(s / 3600L), (byte)((s / 60L) % 60L), (byte)(s % 60L) };
+#if SEKUNDY
+  const byte pocet = 3;
+#else
+  const byte pocet = 2;
+#endif
+  byte n = 0;
+  for (byte i = 0; i < pocet; i++)
+  { if (i > 0) { text[n++] = ':'; }
+    text[n++] = (s < 0) ? '-' : '0' + casti[i] / 10;
+    text[n++] = (s < 0) ? '-' : '0' + casti[i] % 10; }
+  text[n] = '\0';
+
+  u8g2.firstPage();
+  do
+  { nactiGpsBajty();                     // mezi stránkami displeje dočíst GPS
+    u8g2.setFont(CAS_FONT);
+    int x = CAS_X;
+    for (byte i = 0; text[i]; i++)
+    { u8g2.drawGlyph(x, CAS_Y, text[i]);
+      x += (text[i] == ':') ? CAS_DVOJTECKA : CAS_CISLICE; } }
+  while (u8g2.nextPage());
+
+  zobrazeno = s;
+  vykreslenoMs = millis(); }
+
+// ============================================================
+// 10) SETUP
+// ============================================================
+
+void setup()
+{ // Po resetu watchdogem by mohl zůstat běžet s krátkým limitem.
+  MCUSR = 0;
+  wdt_disable();
+  wdt_enable(WDTO_8S);
+
+  // === I2C BUS CLEAR === (displej mohl zůstat viset uprostřed přenosu)
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
+
+  bool byloZaseknute = (digitalRead(SDA) == LOW);
+  if (byloZaseknute) {
+    // 9 hodinových pulzů
+    for (int i = 0; i < 9; i++) {
+      if (digitalRead(SDA) == HIGH) break; // Displej už pustil SDA, můžeme se na to vyjebat
+      pinMode(SCL, OUTPUT);
+      digitalWrite(SCL, LOW);
+      delayMicroseconds(5);
+      pinMode(SCL, INPUT_PULLUP);
+      delayMicroseconds(5);
+    }
+
+    // STOP podmínka - VŽDY, když jsme dělali clearing
+    pinMode(SCL, OUTPUT);
+    digitalWrite(SCL, LOW);       // SCL = LOW
+    delayMicroseconds(5);
+    pinMode(SDA, OUTPUT);
+    digitalWrite(SDA, LOW);       // SDA = LOW
+    delayMicroseconds(5);
+    pinMode(SCL, INPUT_PULLUP);   // SCL jde HIGH
+    delayMicroseconds(5);
+    pinMode(SDA, INPUT_PULLUP);   // SDA LOW->HIGH při SCL=HIGH = STOP
+    delayMicroseconds(5);
+  }
+
+  // Obnovení běžného I2C režimu
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+
+  u8g2.begin();
+
+  // GPS: HW UART (D0/D1), baud s korekcí taktu z EEPROM.
+  nactiKalibraci();
+  gpsOtevriUart(gpsBaudSKorekci());
+
+  // Úvodní obrazovka s verzí (1 s), GPS se mezitím už čte.
+  u8g2.firstPage();
+  do
+  { u8g2.setFont(u8g2_font_6x10_tr);
+    u8g2.drawStr((128 - u8g2.getStrWidth(VERZE)) / 2, 36, VERZE); }
+  while (u8g2.nextPage());
+  unsigned long start = millis();
+  while (millis() - start < 1000UL) { nactiGpsBajty(); }
+
+  gpsPosledniAutobaudMs = millis();
+
+  // Přísný 2s watchdog pro běžný provoz.
+  wdt_enable(WDTO_2S);
+}
+
+// ============================================================
+// 11) LOOP
+// ============================================================
+
+void loop()
+{
+  wdt_reset();
+
+  nactiGpsBajty();
+  zkontrolujZtratuGps();
+  gpsHlidejSpojeni();
+
+  long s = aktualniCas();
+#if SEKUNDY
+  const long DEN = 86400L;
+  long klic = s, klicZobrazeny = zobrazeno;
+#else
+  const long DEN = 1440L;                // HH:MM: stačí změna minuty
+  long klic = (s < 0) ? -1 : s / 60L;
+  long klicZobrazeny = (zobrazeno < 0) ? zobrazeno : zobrazeno / 60L;
+#endif
+
+  // Kolísání zpoždění vět by mohlo čas na okamžik vrátit o 1 krok zpět -> to nekreslit.
+  long rozdil = klic - klicZobrazeny;
+  bool krokZpet = (klic >= 0 && klicZobrazeny >= 0 && (rozdil == -1 || rozdil == DEN - 1));
+
+  if (klic != klicZobrazeny && !krokZpet) { vykresliCas(s); }
+  else if (millis() - vykreslenoMs > 5000UL) { vykresliCas(zobrazeno); }  // obnova displeje (rušení)
+}
