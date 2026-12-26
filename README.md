@@ -15,11 +15,13 @@ MultiGauge od V1.8:
 __
 Ostatní / Historické okénko:
 - Tacho V1 vychází ze Speedo V6
-- MultiGauge V1 vychází ze Speedo V6 + Tacho V1
-- AnaloGauge V1 vychází z MultiGauge V1.3
-- ThermoGauge 0.1 vychází z MultiGauge 1.85 (vyžaduje Stadi_Speedo PCB V2)
+- MultiGauge V1 vycházel ze Speedo V6 + Tacho V1
+- AnaloGauge V1 vycházel z MultiGauge V1.3, od V3 je fully vibe-coded
+- ThermoGauge 0.1 vychází z MultiGauge 1.85 (Thermocouple vyžaduje Stadi_Speedo HW V2)
 - OBDGauge vychází z ThermoGauge 0.3
-
+- GPSGauge - pro Speedo HW V2 (UART pins) and Ublox NEO-M8 GNSS (uBlox M10 sucks)
+- GPS Hodiny - Speedo HW V2 + Ublox NEO-M8 nebo DJI NEO-6Q
+  
 ________________________
 Varianty pro Waveshare ESP32-S3 2.1 TOUCH LCD board:
 
